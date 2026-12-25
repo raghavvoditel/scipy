@@ -4897,6 +4897,49 @@ def _filtfilt_gust(b, a, x, axis=-1, irlen=None):
         end_m = delta_y_bf_fb[..., -m:]
         delta = np.concatenate((start_m, end_m), axis=-1)
 
+    # If b[0] is close to a[0] and a[order] is close to zero, M.dot(ic) hardly
+    # depends on some combinations of the initial conditions, although the output
+    # does, so rounding errors would determine them (gh-26755).  In that case add
+    # equations that the exact solution satisfies.  At the start of the data they
+    # are
+    #     D.dot(x_0) + A.dot(v) = B.dot(u)
+    # where u and v are the final states of the backward passes over x and over the
+    # output of the forward pass.  The equations at the end are the same with the
+    # two directions exchanged.
+    # To derive them, write a filter pass as an equation between polynomials in the
+    # delay z, a(z)*y(z) = b(z)*x(z) + zi(z) - z**n * zf(z), and a backward pass
+    # with 1/z.  Multiply y_bf(z) - y_fb(z) = 0 by a(z)*a(1/z).  Then x cancels, and
+    # the coefficients of z**0, ..., z**(order-1) are these equations.
+    a_last = a[order] / a[0] if len(a) > order else 0
+    if m >= 2*order and 0 < max(abs(b[0] / a[0] - 1), abs(a_last)) < 0.01:
+        a_padded = np.append(a, np.zeros(order + 1 - len(a)))
+        b_padded = np.append(b, np.zeros(order + 1 - len(b)))
+        d = a_padded - b_padded
+        A = linalg.hankel(a_padded[1:])
+        B = linalg.hankel(b_padded[1:])
+        D = linalg.toeplitz(np.append(d[0], np.zeros(order - 1)), d[:-1])
+        # The coefficients of an equation can all be tiny, but they are not
+        # differences of computed numbers, so scaling makes it a useful equation.
+        scale = np.max(np.abs(np.hstack((A, B, D))), axis=1)
+
+        def final_state(u, y):
+            # The state after a backward pass with input u and output y depends only
+            # on the samples that were filtered last.  (A and B are symmetric.)
+            return (u[..., :order].dot(B) - y[..., :order].dot(A)) / a[0]
+
+        same_end = D + A.dot(final_state(Obs.T, Sr.T).T)
+        other_end = np.zeros((order, order))
+        if m == n:
+            # With a truncated impulse response the two ends do not interact.
+            other_end = (B - A).dot(A).dot(Obsr[:order]) / a[0]
+        rows = np.vstack((np.hstack((same_end, other_end)),
+                          np.hstack((other_end, same_end))))
+        M = np.vstack((M, rows / np.tile(scale, 2)[:, np.newaxis]))
+        rhs_start = final_state(x, y_b).dot(B) - final_state(y_f, y_fb).dot(A)
+        rhs_end = (final_state(x[..., ::-1], y_f[..., ::-1]).dot(B)
+                   - final_state(y_b[..., ::-1], y_bf[..., ::-1]).dot(A))
+        delta = np.concatenate((delta, rhs_start / scale, rhs_end / scale), axis=-1)
+
     # ic_opt holds the "optimal" initial conditions.
     # The following code computes the result shown in the formula
     # of the paper between equations (6) and (7).

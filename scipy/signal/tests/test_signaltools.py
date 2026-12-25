@@ -3248,6 +3248,82 @@ def check_filtfilt_gust(b, a, shape, axis, irlen=None):
     xp_assert_close(zg2, zo2, rtol=1e-8, atol=1e-9)
 
 
+def test_filtfilt_gust_poles_close_to_zero():
+    # gh-26755: with b[0] == a[0], poles close to zero made the initial states
+    # ill-determined. As p -> 0 the result must approach that of the filter
+    # without these poles (the exact relative difference is 3.6*p), and
+    # reversing the data must reverse the result.
+    x = np.random.default_rng(0).standard_normal(97)
+    y0 = filtfilt([1.0], [1.0, -0.5], x, method="gust")
+    for p in 10.0**-np.arange(2, 13):
+        a = np.poly([0.5, p, p])
+        y = filtfilt([1.0], a, x, method="gust")
+        assert np.linalg.norm(y - y0) < (3.7*p + 1e-13) * np.linalg.norm(y0)
+        yr = filtfilt([1.0], a, x[::-1], method="gust")[::-1]
+        xp_assert_close(yr, y, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("p", [1e-3, -1e-6, 1e-9])
+def test_filtfilt_gust_even_and_odd_samples(p):
+    # A filter in z**2 filters the even and the odd samples separately, so two
+    # combinations of the initial states are ill-determined at each end. For a
+    # first-order filter with b = [a[0]] the exact result is zero at both ends.
+    x = np.random.default_rng(1).standard_normal(60)
+    y = filtfilt([1.0], [1.0, 0.0, p], x, method="gust")
+    xp_assert_close(y[[0, 1, -2, -1]], np.zeros(4), atol=1e-12)
+    for k in (0, 1):
+        y_k = filtfilt([1.0], [1.0, p], x[k::2], method="gust")
+        xp_assert_close(y[k::2], y_k, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("b, a", [
+    ([1.0, 0.0, 0.0], [1.0, -0.7, 0.1]),
+    ([0.3, 0.0, 0.0], [2.0, 0.3, -0.4]),
+    ([1.0, 0.4, -0.3], [1.0, -0.7, 0.1]),
+    ([0.5, 0.2, 0.1], [1.2, -1.2, 0.0]),
+    # The equations are used for the following filters.
+    ([1.0, 0.0, 0.0], [1.0, -0.5, 1e-9]),
+    ([0.3, 0.0, 0.0, 0.0], [0.3, 0.1, 0.0, -1e-10]),
+    ([1.0, 0.4, 0.0, 0.0], [1.0, 0.3, -0.1, 1e-10]),
+    ([1.0 + 1e-9, 0.0, 0.0], [1.0, -0.5, 1e-10]),
+])
+def test_filtfilt_gust_end_conditions(b, a):
+    # The equations that are added to the least-squares problem if it is
+    # ill-conditioned hold for every filter with unique initial states.
+    b, a, order = np.array(b), np.array(a), len(a) - 1
+    x = np.random.default_rng(2).standard_normal(50)
+    y, x0, x1 = _filtfilt_gust(b, a, x)
+    for first, second, data in [(x0, x1, x), (x1, x0, x[::-1])]:
+        y_fwd = lfilter(b, a, data, zi=first)[0]
+        v = lfilter(b, a, y_fwd[::-1], zi=second)[1]
+        u = lfilter(b, a, data[::-1], zi=second)[1]
+        for k in range(order):
+            factors = np.concatenate(((a - b)[:order-k], a[k+1:], -b[k+1:]))
+            numbers = np.concatenate((first[k:], v[:order-k], u[:order-k]))
+            assert abs(factors @ numbers) < 1e-10 * np.max(np.abs(factors))
+    xp_assert_close(lfilter(b, a, lfilter(b, a, x, zi=x0)[0][::-1], zi=x1)[0][::-1],
+                    y, rtol=1e-10, atol=1e-10)
+
+
+def test_filtfilt_gust_no_unique_initial_states():
+    # With b[0] == a[0] and b longer than a, the two orders of filtering cannot
+    # be made to agree and the end conditions must not be used. The result is
+    # still the least-squares solution: no other initial states come closer.
+    b, a = np.array([1.0, 0.4, -0.3]), np.array([1.0, -1.0])
+    x = np.random.default_rng(3).standard_normal(50)
+    x0, x1 = _filtfilt_gust(b, a, x)[1:]
+
+    def mismatch(x0, x1):
+        fwd = lfilter(b, a, x, zi=x0)[0]
+        bwd = lfilter(b, a, x[::-1], zi=x1)[0][::-1]
+        return np.linalg.norm(lfilter(b, a, fwd[::-1], zi=x1)[0][::-1]
+                              - lfilter(b, a, bwd, zi=x0)[0])
+
+    best = mismatch(x0, x1)
+    for step in 1e-3 * np.vstack((np.eye(4), -np.eye(4))):
+        assert mismatch(x0 + step[:2], x1 + step[2:]) > best - 1e-10
+
+
 @make_xp_test_case(choose_conv_method)
 @pytest.mark.fail_slow(10)
 def test_choose_conv_method(xp):
